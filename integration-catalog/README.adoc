@@ -1,0 +1,69 @@
+= integration-catalog deployment example
+
+Kustomize deployment for the
+https://github.com/Evolveum/integration-catalog[`integration-catalog`]
+application - a Spring Boot backend serving an Angular frontend, backed by
+PostgreSQL. It is a standalone connector publication and distribution
+application and listens on port `8080`.
+
+== Contents
+
+----
+base/
+  postgres.yaml        # PostgreSQL 16 (PVC + Deployment + Service)
+  deployment.yaml      # integration-catalog Deployment (port 8080),
+                       #   wait-for-db init container
+  service.yaml         # ClusterIP Service
+  sql/                 # 01_schema.sql, 02_data.sql (from upstream config/sql)
+  kustomization.yaml   # mounts sql/ as the DB init ConfigMap
+overlay/demo/
+  namespace.yaml       # midpilot-integration-catalog-demo
+  ingress.yaml         # host integration-catalog.demo.local
+  kustomization.yaml   # db password secret, namespace
+----
+
+The schema is created from the upstream init scripts (`config/sql/`), which are
+mounted into PostgreSQL's `/docker-entrypoint-initdb.d` via a ConfigMap and run
+on first database initialization (the app uses `spring.jpa.hibernate.ddl-auto=none`).
+
+== Build the image
+
+From a checkout of the `integration-catalog` repository (the Dockerfile builds
+the Angular frontend and the Spring Boot backend in multiple stages):
+
+[source,bash]
+----
+minikube image build -t integration-catalog:demo -f docker/Dockerfile .
+----
+
+== Deploy
+
+[source,bash]
+----
+kubectl apply -k overlay/demo
+kubectl -n midpilot-integration-catalog-demo rollout status deploy/integration-catalog-db
+kubectl -n midpilot-integration-catalog-demo rollout status deploy/integration-catalog
+----
+
+== Verify
+
+[source,bash]
+----
+kubectl -n midpilot-integration-catalog-demo port-forward svc/integration-catalog 8080:8080
+
+curl -s http://127.0.0.1:8080/                  # Angular frontend -> 200
+curl -s http://127.0.0.1:8080/api/applications  # seeded catalog data
+----
+
+== Configuration
+
+* The app reads its datasource from `SPRING_DATASOURCE_URL`,
+  `SPRING_DATASOURCE_USERNAME` and `SPRING_DATASOURCE_PASSWORD` (the latter from
+  Secret `integration-catalog-secret`, key `DB_PASSWORD`).
+* The upstream image's GitHub and Jenkins integrations are optional and left
+  unconfigured here (the app starts with empty defaults). They are only used by
+  the Evolveum-internal build/publication workflow and are not needed to run the
+  catalog.
+
+The bundled PostgreSQL is for local testing; point `SPRING_DATASOURCE_*` at an
+external database for anything beyond a demo.

@@ -1,0 +1,29 @@
+{{- if .Values.vllm.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vllm-models
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.vllm.persistence.models.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.vllm.persistence.models.size }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vllm-hf-cache
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.vllm.persistence.hfCache.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.vllm.persistence.hfCache.size }}
+{{- end }}

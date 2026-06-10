@@ -1,0 +1,67 @@
+= smart-integration deployment example
+
+Kustomize deployment for the
+https://github.com/Evolveum/midpilot-smart-integration[`midpilot-smart-integration`]
+microservice - a FastAPI service exposing AI-assisted schema matching, mapping,
+delineation and correlation endpoints. It listens on port `8090` and has no
+database; it only needs an OpenAI-compatible LLM endpoint.
+
+== Contents
+
+----
+base/
+  deployment.yaml      # smart-integration Deployment (port 8090)
+  service.yaml         # ClusterIP Service
+  kustomization.yaml
+overlay/demo/
+  namespace.yaml       # midpilot-smart-integration-demo
+  ingress.yaml         # host smart-integration.demo.local
+  kustomization.yaml   # config + secret generators, namespace
+----
+
+== Build the image
+
+From a checkout of the `midpilot-smart-integration` repository:
+
+[source,bash]
+----
+minikube image build -t midpilot-smart-integration:demo .
+----
+
+== Deploy
+
+[source,bash]
+----
+kubectl apply -k overlay/demo
+kubectl -n midpilot-smart-integration-demo rollout status deploy/smart-integration
+----
+
+== Verify
+
+[source,bash]
+----
+kubectl -n midpilot-smart-integration-demo port-forward svc/smart-integration 8090:8090
+
+curl -s http://127.0.0.1:8090/docs            # OpenAPI UI -> 200
+curl -s http://127.0.0.1:8090/openapi.json    # API definition
+----
+
+The `/health` endpoint performs a live LLM call and returns `503` until the LLM
+backend is actually reachable - that is why the Deployment uses TCP probes on the
+service port rather than an HTTP `/health` probe.
+
+== Configuration
+
+Configuration is passed as environment variables (see `src/config.py` upstream).
+The demo overlay sets:
+
+* ConfigMap `smart-integration-config`: `++LLM__OPENAI_API_BASE++`, `++LLM__MODEL_NAME++`, `++LOGGING__LEVEL++`
+* Secret `smart-integration-secret`: `++LLM__OPENAI_API_KEY++` (fixed demo key)
+
+By default `++LLM__OPENAI_API_BASE++` points at the in-cluster LiteLLM proxy from
+the `midpilot-llm` chart in this repo (`http://litellm.midpilot-llm-demo.svc.cluster.local:4000/v1`),
+and `++LLM__OPENAI_API_KEY++` is the same fixed demo key as that chart's `scripts/create-secrets.sh`,
+so deploy that chart first (see `../midpilot-llm/README.adoc`) and the wiring works out of the box.
+For real use replace the demo key with a LiteLLM virtual key, or point
+`++LLM__OPENAI_API_BASE++` at any external OpenAI-compatible endpoint (for example
+`https://openrouter.ai/api/v1`) with that provider's key.

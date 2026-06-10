@@ -1,0 +1,79 @@
+= connector-gen deployment example
+
+Kustomize deployment for the
+https://github.com/Evolveum/midpilot-connector-gen[`midpilot-connector-gen`]
+microservice - a FastAPI service implementing the session-oriented connector
+generation pipeline (discovery, scrape, digester, codegen). It listens on port
+`8090`, requires a PostgreSQL database, and calls an OpenAI-compatible LLM
+endpoint.
+
+== Contents
+
+----
+base/
+  postgres.yaml        # PostgreSQL 15 (PVC + Deployment + Service)
+  deployment.yaml      # connector-gen Deployment with init containers:
+                       #   wait-for-db, then "alembic upgrade head"
+  service.yaml         # ClusterIP Service (port 8090)
+  kustomization.yaml
+overlay/demo/
+  namespace.yaml       # midpilot-connector-gen-demo
+  ingress.yaml         # host connector-gen.demo.local
+  kustomization.yaml   # config + secret generators, namespace
+----
+
+The application touches the database on startup, so the schema must exist
+first. The Deployment runs Alembic migrations (`alembic upgrade head`) in an
+init container, after a `wait-for-db` init container blocks until PostgreSQL is
+reachable.
+
+== Build the image
+
+The upstream image is built on top of a public Playwright base image
+referenced by the Dockerfile, so a plain build works:
+
+[source,bash]
+----
+# from a checkout of the midpilot-connector-gen repository
+minikube image build -t midpilot-connector-gen:demo .
+----
+
+== Deploy
+
+[source,bash]
+----
+kubectl apply -k overlay/demo
+kubectl -n midpilot-connector-gen-demo rollout status deploy/connector-gen-db
+kubectl -n midpilot-connector-gen-demo rollout status deploy/connector-gen
+----
+
+== Verify
+
+[source,bash]
+----
+# migrations applied by the init container
+kubectl -n midpilot-connector-gen-demo logs deploy/connector-gen -c db-migrate
+
+# service health
+kubectl -n midpilot-connector-gen-demo port-forward svc/connector-gen 8090:8090
+curl -s http://127.0.0.1:8090/health     # -> {"message":"OK"}
+----
+
+== Configuration
+
+* ConfigMap `connector-gen-config`: database connection (`++DATABASE__HOST++`,
+  `++DATABASE__PORT++`, `++DATABASE__NAME++`, `++DATABASE__USER++`), `++SEARCH__METHOD_NAME++`
+  (`ddgs`, which needs no API key), and `++LLM__OPENAI_API_BASE++` / `++LLM__MODEL_NAME++`.
+* Secret `connector-gen-secret`: `++DATABASE__PASSWORD++`, `++DATABASE__URL++` (used by
+  Alembic and SQLAlchemy) and `LLM__OPENAI_API_KEY` (fixed demo key).
+
+By default `++LLM__OPENAI_API_BASE++` points at the in-cluster LiteLLM proxy from
+the `midpilot-llm` chart in this repo
+(`http://litellm.midpilot-llm-demo.svc.cluster.local:4000/v1`), and
+`++LLM__OPENAI_API_KEY++` is the same fixed demo key as that chart's
+`scripts/create-secrets.sh`, so deploy that chart first (see
+`../midpilot-llm/README.adoc`) and the wiring works out of the box. For real use
+replace the demo key with a LiteLLM virtual key, or point
+`++LLM__OPENAI_API_BASE++` at any external OpenAI-compatible endpoint. The bundled
+PostgreSQL is for local testing; point the `++DATABASE__*++` values at an external
+database for anything beyond a demo.

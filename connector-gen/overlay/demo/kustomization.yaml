@@ -1,0 +1,37 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: midpilot-connector-gen-demo
+
+resources:
+  - namespace.yaml
+  - ../../base
+  - ingress.yaml
+
+configMapGenerator:
+  - name: connector-gen-config
+    literals:
+      - LOGGING__LEVEL=info
+      - DATABASE__HOST=connector-gen-db
+      - DATABASE__PORT=5432
+      - DATABASE__NAME=connector_gen
+      - DATABASE__USER=connector_gen
+      # Web search backend used during discovery. "ddgs" needs no API key.
+      - SEARCH__METHOD_NAME=ddgs
+      # Points at the in-cluster LiteLLM proxy from the midpilot-llm chart in
+      # this repo (deploy it into namespace midpilot-llm-demo first). Change to
+      # any OpenAI-compatible endpoint (e.g. https://openrouter.ai/api/v1) to
+      # use an external provider instead.
+      - LLM__OPENAI_API_BASE=http://litellm.midpilot-llm-demo.svc.cluster.local:4000/v1
+      - LLM__MODEL_NAME=gpt-oss-120b
+
+secretGenerator:
+  - name: connector-gen-secret
+    literals:
+      - DATABASE__PASSWORD=connector_gen
+      # Used by Alembic migrations and SQLAlchemy.
+      - DATABASE__URL=postgresql+asyncpg://connector_gen:connector_gen@connector-gen-db:5432/connector_gen
+      # Matches the fixed demo master key from midpilot-llm/scripts/create-secrets.sh,
+      # so the wiring to the in-cluster LiteLLM works out of the box. Replace with
+      # a real LiteLLM virtual key or an external provider key for anything real.
+      - LLM__OPENAI_API_KEY=midpilot-demo-key

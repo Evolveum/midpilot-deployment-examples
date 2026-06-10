@@ -1,0 +1,169 @@
+# Public midpilot-llm example: vLLM (model serving) behind LiteLLM (OpenAI-compatible
+# proxy with virtual API keys), backed by PostgreSQL.
+#
+# vLLM realistically needs a CUDA GPU. The chart renders without one (GPU is a
+# toggle), but the model only serves on a GPU node. There is intentionally no
+# NetworkPolicy here, to stay consistent with the other examples in this repo.
+
+# ---------------------------------------------------------------------------
+# vLLM model server
+# ---------------------------------------------------------------------------
+vllm:
+  enabled: true
+
+  image:
+    repository: vllm/vllm-openai
+    tag: "v0.21.0-cu129-ubuntu2404"
+    pullPolicy: IfNotPresent
+
+  replicaCount: 1
+
+  gpu:
+    # Set to false only to render/inspect the manifests on a cluster without
+    # GPUs. With GPU disabled the pod schedules anywhere but vLLM will not serve.
+    enabled: true
+    count: 1
+    runtimeClassName: nvidia
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+
+  resources:
+    requests:
+      cpu: "2"
+      memory: 16Gi
+    limits:
+      cpu: "8"
+      memory: 32Gi
+
+  service:
+    port: 8000
+
+  persistence:
+    models:
+      size: 200Gi
+      # "" uses the cluster default StorageClass.
+      storageClass: ""
+    hfCache:
+      size: 100Gi
+      storageClass: ""
+
+  # Shared memory size (vLLM uses /dev/shm for tensor parallelism / IPC).
+  shm:
+    size: 16Gi
+
+  model: openai/gpt-oss-120b
+  # Portable defaults. Add hardware-specific tuning (e.g. --kv-cache-dtype=fp8,
+  # --max-cudagraph-capture-size) for your GPU as needed.
+  args:
+    - "--model=openai/gpt-oss-120b"
+    - "--download-dir=/root/models"
+    - "--gpu-memory-utilization=0.92"
+    - "--tool-call-parser"
+    - "openai"
+    - "--reasoning-parser"
+    - "openai_gptoss"
+    - "--enable-auto-tool-choice"
+    - "--tensor-parallel-size=1"
+
+  envVars:
+    HF_HOME: /root/.cache/huggingface
+
+# ---------------------------------------------------------------------------
+# In-chart PostgreSQL for LiteLLM (virtual keys, users, spend tracking)
+# ---------------------------------------------------------------------------
+postgresql:
+  image: postgres:16-alpine
+  database: litellm
+  # Credentials live in the litellm-postgresql Secret created by
+  # scripts/create-secrets.sh (keys: username, password).
+  secretName: litellm-postgresql
+  persistence:
+    size: 10Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+# ---------------------------------------------------------------------------
+# LiteLLM proxy (upstream litellm-helm chart)
+# ---------------------------------------------------------------------------
+litellm-helm:
+  fullnameOverride: litellm
+
+  image:
+    repository: ghcr.io/berriai/litellm-database
+    pullPolicy: IfNotPresent
+
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "1Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+
+  separateHealthApp: true
+  separateHealthPort: 8081
+
+  envVars:
+    LITELLM_MODE: "PRODUCTION"
+    LITELLM_LOG: "ERROR"
+    USE_PRISMA_MIGRATE: "True"
+    TZ: "UTC"
+
+  environmentSecrets:
+    - litellm-env
+
+  masterkeySecretName: litellm-env
+  masterkeySecretKey: LITELLM_MASTER_KEY
+
+  proxy_config:
+    model_list:
+      - model_name: gpt-oss-120b
+        litellm_params:
+          model: hosted_vllm/openai/gpt-oss-120b
+          api_base: http://vllm:8000/v1
+          api_key: os.environ/VLLM_API_KEY
+    general_settings:
+      master_key: os.environ/LITELLM_MASTER_KEY
+      allow_requests_on_db_unavailable: True
+    litellm_settings:
+      request_timeout: 600
+      json_logs: true
+
+  ingress:
+    enabled: true
+    # "" uses the cluster default IngressClass.
+    className: ""
+    hosts:
+      - host: midpilot-llm.local
+        paths:
+          - path: /
+            pathType: Prefix
+
+  # Use the in-chart PostgreSQL above instead of the litellm-helm bundled one.
+  db:
+    deployStandalone: false
+    useExisting: true
+    endpoint: midpilot-llm-postgresql
+    database: litellm
+    secret:
+      name: litellm-postgresql
+      usernameKey: username
+      passwordKey: password
+
+  migrationJob:
+    enabled: true
+
+  serviceMonitor:
+    enabled: false

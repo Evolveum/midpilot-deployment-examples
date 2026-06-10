@@ -1,0 +1,2 @@
+# Vendored Helm dependency (fetch with: helm dependency build)
+charts/

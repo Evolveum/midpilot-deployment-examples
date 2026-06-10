@@ -1,0 +1,146 @@
+= midpilot-llm
+
+Public Helm chart example for the midPilot LLM service: an in-cluster
+https://docs.vllm.ai/[vLLM] model server fronted by
+https://docs.litellm.ai/[LiteLLM] (an OpenAI-compatible proxy that issues
+virtual API keys and tracks usage), backed by PostgreSQL.
+
+This is the LLM backend that `smart-integration` and `connector-gen` can call
+through their `++LLM__OPENAI_API_BASE++` / `++LLM__OPENAI_API_KEY++` settings.
+It is an umbrella chart that wraps the upstream `litellm-helm` chart and adds the vLLM
+deployment and a small PostgreSQL.
+
+== GPU requirement
+
+vLLM serves the model on a CUDA GPU. The chart renders and installs without a
+GPU (`vllm.gpu.enabled=false`), but the model will not actually serve there - so
+this component is not meant to run on a GPU-less local cluster like minikube.
+Point the AI services at an external OpenAI-compatible endpoint when you have no GPU.
+
+Just like the Kustomize examples in this repo there is no NetworkPolicy here.
+
+=== Configuring the GPU
+
+GPU is enabled by default. It relies on the cluster having the NVIDIA device
+plugin advertising `nvidia.com/gpu`, GPU nodes labelled accordingly, and
+(optionally) an `nvidia` RuntimeClass. Adjust the `vllm.gpu` values to match
+your cluster:
+
+[source,yaml]
+----
+vllm:
+  gpu:
+    enabled: true
+    count: 1                          # nvidia.com/gpu requested (requests = limits)
+    runtimeClassName: nvidia          # set "" if you don't use a GPU RuntimeClass
+    nodeSelector:
+      nvidia.com/gpu.present: "true"  # match the label on your GPU nodes
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+----
+
+Override at install time, for example:
+
+[source,bash]
+----
+helm install midpilot-llm . -n midpilot-llm \
+  --set vllm.gpu.count=2 \
+  --set vllm.gpu.nodeSelector.gpu-type=h100
+----
+
+With `vllm.gpu.enabled=false` the GPU request, node selector, tolerations and
+RuntimeClass are all dropped (use only to render/inspect on a GPU-less cluster;
+vLLM will not serve a model in that mode).
+
+NOTE: With GPU enabled, the default `runtimeClassName: nvidia` requires that
+RuntimeClass to exist in the cluster, otherwise the vLLM pod is rejected at
+creation (the ReplicaSet reports `FailedCreate`). On a cluster that has the
+RuntimeClass but no GPU, the pod is created and stays `Pending`. Set
+`vllm.gpu.runtimeClassName=""` if your GPU nodes don't use a RuntimeClass.
+
+== Components
+
+[cols="1,1,2"]
+|===
+| Component | Kind | Notes
+
+| vLLM       | Deployment        | `vllm/vllm-openai`, serves the model on a GPU, ClusterIP `vllm:8000`
+| LiteLLM    | Deployment (dep)  | upstream `litellm-helm`, OpenAI-compatible proxy, Ingress
+| PostgreSQL | Deployment + PVC  | stores LiteLLM virtual keys, users and spend data
+|===
+
+== Configuration to review
+
+* `vllm.gpu.*` - GPU toggle, count, `runtimeClassName`, node selector and tolerations
+* `vllm.model` / `vllm.args` - served model and vLLM arguments (portable defaults; add GPU-specific tuning as needed)
+* `vllm.persistence.*` and `postgresql.persistence.*` - sizes and `storageClass` (empty = cluster default)
+* `litellm-helm.ingress` - host and `className` (empty = cluster default)
+* `litellm-helm.proxy_config.model_list` - the model exposed by the proxy
+
+== Deploy
+
+[source,bash]
+----
+# 1. Fetch the litellm-helm dependency
+helm dependency update .
+
+# 2. Create the required secrets (master/salt keys, UI login, vLLM key, DB creds)
+NAMESPACE=midpilot-llm-demo ./scripts/create-secrets.sh
+
+# 3. Install
+helm install midpilot-llm . -n midpilot-llm-demo --create-namespace
+----
+
+Render without installing (e.g. to inspect on a GPU-less machine):
+
+[source,bash]
+----
+helm template midpilot-llm . --set vllm.gpu.enabled=false
+----
+
+== Access
+
+* *API*: through the LiteLLM Ingress host, `https://<host>/v1/*` with
+  `Authorization: Bearer <virtual-key>` (mint a virtual key in the LiteLLM UI;
+  do not use `LITELLM_MASTER_KEY` for application traffic).
+* *UI*: `https://<host>/ui` (login with `UI_USERNAME` / `UI_PASSWORD`).
+
+== Connecting the AI services
+
+The `smart-integration` and `connector-gen` overlays in this repo are already
+configured to use this proxy in-cluster, via its Service DNS:
+
+----
+LLM__OPENAI_API_BASE = http://litellm.midpilot-llm-demo.svc.cluster.local:4000/v1
+LLM__MODEL_NAME      = gpt-oss-120b
+----
+
+They only need a key. Mint a LiteLLM virtual key and put it in their overlay
+`secretGenerator` (`++LLM__OPENAI_API_KEY++`):
+
+[source,bash]
+----
+# mint a virtual key using the master key from the litellm-env secret
+MASTER=$(kubectl -n midpilot-llm-demo get secret litellm-env \
+  -o jsonpath='{.data.LITELLM_MASTER_KEY}' | base64 -d)
+kubectl -n midpilot-llm-demo port-forward svc/litellm 4000:4000 &
+curl -s http://127.0.0.1:4000/key/generate \
+  -H "Authorization: Bearer $MASTER" -H "Content-Type: application/json" \
+  -d '{"models":["gpt-oss-120b"]}'
+# -> use the returned "key" as LLM__OPENAI_API_KEY in the service overlay
+----
+
+Without a GPU the vLLM backend stays `Pending`, so these calls reach LiteLLM but
+then fail at the backend - the request path is correct, only inference is
+unavailable.
+
+== Notes
+
+* This is the public, de-branded counterpart of an internal production chart.
+  Internal specifics (GitOps Application, outbound proxy and private CA,
+  storage classes, managed PostgreSQL operator, off-site backups, network
+  policies) were removed in favour of portable defaults.
+* The bundled PostgreSQL is for getting started; use a managed/HA database for
+  production.
